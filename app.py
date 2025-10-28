@@ -49,7 +49,8 @@ with col1:
     text_file = st.file_uploader(
         "Upload text file",
         type=['txt', 'csv'],
-        help="Upload the text you want to code (TXT or CSV)"
+        help="Upload the text you want to code (TXT or CSV)",
+        key="text_uploader"
     )
     
     if text_file:
@@ -69,7 +70,8 @@ with col1:
                         text_column = st.selectbox(
                             "Select text column",
                             options=text_df.columns.tolist(),
-                            help="Choose which column contains the text to analyze"
+                            help="Choose which column contains the text to analyze",
+                            key=f"text_col_{text_file.name}"
                         )
                         text_content = " ".join(text_df[text_column].astype(str).tolist())
                         
