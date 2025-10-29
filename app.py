@@ -4,13 +4,22 @@ import dspy
 from typing import List
 import io
 import re
+from datetime import datetime
+
+
+if "results_df" not in st.session_state:
+    st.session_state.results_df = None
+if "stopped" not in st.session_state:
+    st.session_state.stopped = False
+if "processing" not in st.session_state:
+    st.session_state.processing = False
 
 st.set_page_config(page_title="Construct Coder", page_icon="📊", layout="wide")
 
 st.title("📊 Construct Coding Tool")
 st.write("Upload your text and codebook to automatically code constructs using AI")
 
-# Sidebar for settings
+
 with st.sidebar:
     st.header("⚙️ Settings")
 
@@ -18,7 +27,6 @@ with st.sidebar:
         "OpenRouter API Key", type="password", help="Get your key at openrouter.ai"
     )
 
-    # Model selection with custom option
     st.subheader("Model Selection")
     model_options = [
         "google/gemini-2.5-pro",
@@ -169,7 +177,7 @@ with col2:
         with st.expander("Preview codebook"):
             st.dataframe(codebook, height=200)
 
-# Prompt customization section
+
 st.divider()
 st.subheader("✏️ Customize Prompt (Optional)")
 
@@ -216,7 +224,7 @@ Your response:"""
         help="Single prompt that processes all constructs at once. Use {text} and {codebook} placeholders.",
     )
 
-# Initialize API
+
 if api_key and model_name:
     try:
         lm = dspy.LM(
@@ -233,7 +241,6 @@ else:
     api_configured = False
 
 
-# Processing functions
 def call_llm(prompt: str) -> str:
     """Call LLM with a prompt using dspy"""
     response = dspy.Predict("prompt -> response")(prompt=prompt)
@@ -263,7 +270,6 @@ def parse_response(response: str) -> List[dict]:
             except ValueError:
                 current_confidence = 0.5
 
-            # When we have all three pieces, save the result
             if current_construct and current_quote and current_confidence is not None:
                 results.append(
                     {
@@ -272,7 +278,7 @@ def parse_response(response: str) -> List[dict]:
                         "confidence": current_confidence,
                     }
                 )
-                # Reset for next instance (but keep construct for multiple quotes of same construct)
+
                 current_quote = None
                 current_confidence = None
 
@@ -319,18 +325,25 @@ def code_constructs(
 
     all_results = []
 
-    stop_placeholder = st.empty()
-    stopped = False
+    if "stop_requested" not in st.session_state:
+        st.session_state.stop_requested = False
 
     if text_df is not None and doc_id_col and text_col:
         progress_bar = st.progress(0)
         status_text = st.empty()
+        stop_button = st.button("⏹️ Stop Processing", key="stop_button")
 
         for idx, row in text_df.iterrows():
-            if stop_placeholder.button("⏹️ Stop Processing", key=f"stop_{idx}"):
-                stopped = True
+            # Check if stop was requested
+            if stop_button or st.session_state.stop_requested:
+                st.session_state.stop_requested = True
                 st.warning(f"⚠️ Processing stopped at document {idx + 1}/{len(text_df)}")
-                break
+                # Combine results collected so far
+                if all_results:
+                    final_df = pd.concat(all_results, ignore_index=True)
+                    st.session_state.results_df = final_df
+                    st.session_state.stopped = True
+                return
 
             doc_id = str(row[doc_id_col])
             text = str(row[text_col])
@@ -338,6 +351,7 @@ def code_constructs(
             status_text.text(f"Processing document {idx + 1}/{len(text_df)}: {doc_id}")
 
             try:
+                # Process all constructs for this document in one call
                 doc_results = code_single_document(text, codebook, doc_id)
                 if not doc_results.empty:
                     all_results.append(doc_results)
@@ -349,30 +363,40 @@ def code_constructs(
 
         status_text.empty()
         progress_bar.empty()
-        stop_placeholder.empty()
 
     else:
+        # Single document processing
         with st.spinner("Processing document..."):
             doc_results = code_single_document(text_content, codebook)
             if not doc_results.empty:
                 all_results.append(doc_results)
 
+    # Combine all results
     if all_results:
         final_df = pd.concat(all_results, ignore_index=True)
-        return final_df, stopped
+        st.session_state.results_df = final_df
+        st.session_state.stopped = False
     else:
-        return pd.DataFrame(
+        st.session_state.results_df = pd.DataFrame(
             columns=["Document_ID", "Construct", "Quote", "Confidence"]
-        ), stopped
+        )
+        st.session_state.stopped = False
 
 
+# Main execution
 if text_file and codebook_file and api_configured:
     st.divider()
 
     if st.button("🚀 Code Constructs", type="primary", use_container_width=True):
+        # Reset session state
+        st.session_state.stop_requested = False
+        st.session_state.results_df = None
+        st.session_state.stopped = False
+        st.session_state.processing = True
+
         with st.spinner("Processing... This may take a minute."):
             try:
-                results_df, stopped = code_constructs(
+                code_constructs(
                     text_content=text_content,
                     text_df=text_df,
                     doc_id_col=doc_id_col,
@@ -380,33 +404,38 @@ if text_file and codebook_file and api_configured:
                     codebook=codebook,
                 )
 
-                if stopped:
-                    st.warning(
-                        "⚠️ Processing was stopped early. Showing partial results."
-                    )
-                else:
+                if not st.session_state.stop_requested:
                     st.success("✅ Processing complete!")
-
-                if not results_df.empty:
-                    st.subheader("📊 Results")
-                    st.dataframe(results_df, use_container_width=True)
-
-                    csv = results_df.to_csv(index=False)
-                    st.download_button(
-                        label="⬇️ Download CSV",
-                        data=csv,
-                        file_name="coded_constructs_partial.csv"
-                        if stopped
-                        else "coded_constructs.csv",
-                        mime="text/csv",
-                        use_container_width=True,
-                    )
-                else:
-                    st.info("No results to display")
 
             except Exception as e:
                 st.error(f"Error during processing: {str(e)}")
                 st.exception(e)
+
+    if (
+        st.session_state.results_df is not None
+        and not st.session_state.results_df.empty
+    ):
+        if st.session_state.stopped:
+            st.warning("⚠️ Processing was stopped early. Showing partial results.")
+
+        st.subheader("📊 Results")
+        st.dataframe(st.session_state.results_df, use_container_width=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_filename = text_file.name.rsplit(".", 1)[0]
+        if st.session_state.stopped:
+            filename = f"{base_filename}_constructs_partial_{timestamp}.csv"
+        else:
+            filename = f"{base_filename}_constructs_{timestamp}.csv"
+
+        csv = st.session_state.results_df.to_csv(index=False)
+        st.download_button(
+            label="⬇️ Download CSV",
+            data=csv,
+            file_name=filename,
+            mime="text/csv",
+            use_container_width=True,
+        )
 
 elif not api_configured:
     st.info(
@@ -415,6 +444,6 @@ elif not api_configured:
 elif not text_file or not codebook_file:
     st.info("👆 Upload both text and codebook files to begin")
 
-
+# Footer
 st.divider()
 st.caption("Built with DSPy & Streamlit • Powered by OpenRouter")
