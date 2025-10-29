@@ -3,13 +3,14 @@ import pandas as pd
 import dspy
 from typing import List
 import io
+import re
 
 st.set_page_config(page_title="Construct Coder", page_icon="📊", layout="wide")
 
 st.title("📊 Construct Coding Tool")
 st.write("Upload your text and codebook to automatically code constructs using AI")
 
-
+# Sidebar for settings
 with st.sidebar:
     st.header("⚙️ Settings")
 
@@ -17,18 +18,32 @@ with st.sidebar:
         "OpenRouter API Key", type="password", help="Get your key at openrouter.ai"
     )
 
-    model_name = st.selectbox(
+    # Model selection with custom option
+    st.subheader("Model Selection")
+    model_options = [
+        "google/gemini-2.5-pro",
+        "google/gemini-2.5-flash",
+        "google/gemini-2.5-flash-lite",
+        "openai/gpt-5",
+        "openai/gpt-5-mini",
+        "anthropic/claude-sonnet-4",
+        "anthropic/claude-3.5-haiku",
+        "Custom (enter below)",
+    ]
+
+    model_selection = st.selectbox(
         "Choose Model",
-        [
-            "google/gemini-2.5-pro",
-            "google/gemini-2.5-flash",
-            "google/gemini-2.5-flash-lite",
-            "openai/gpt-5",
-            "openai/gpt-5-mini",
-            "anthropic/claude-sonnet-4",
-            "anthropic/claude-3.5-haiku",
-        ],
+        model_options,
     )
+
+    if model_selection == "Custom (enter below)":
+        model_name = st.text_input(
+            "Enter custom model name",
+            placeholder="e.g., anthropic/claude-3-opus",
+            help="Enter the full model path as used by OpenRouter",
+        )
+    else:
+        model_name = model_selection
 
     st.divider()
 
@@ -37,12 +52,12 @@ with st.sidebar:
     1. Enter your OpenRouter API key
     2. Upload your text file (or CSV with documents)
     3. Upload your codebook
-    4. Optionally customize prompts
+    4. Optionally customize prompt
     5. Click "Code Constructs"
     6. Download results as CSV
     """)
 
-
+# Main content area
 col1, col2 = st.columns(2)
 
 with col1:
@@ -154,63 +169,55 @@ with col2:
         with st.expander("Preview codebook"):
             st.dataframe(codebook, height=200)
 
-
+# Prompt customization section
 st.divider()
-st.subheader("✏️ Customize Prompts (Optional)")
+st.subheader("✏️ Customize Prompt (Optional)")
 
-with st.expander("Edit Prompt Templates"):
-    st.markdown(
-        "Use `{text}`, `{codebook}`, `{construct_name}`, and `{construct_definition}` as placeholders"
-    )
+with st.expander("Edit Prompt Template"):
+    st.markdown("""
+    Use `{text}` and `{codebook}` as placeholders.
+    
+    The prompt should ask the LLM to identify ALL constructs in one pass and extract instances for each.
+    """)
 
-    default_identification_prompt = """You are analyzing text to identify psychological constructs.
+    default_prompt = """You are analyzing text to identify and extract instances of psychological constructs.
 
 Text to analyze:
 {text}
 
-Available constructs from codebook:
+Codebook of constructs:
 {codebook}
 
-Please identify which of these constructs are present in the text. Return ONLY a comma-separated list of construct names that appear in the text.
+Instructions:
+1. Identify which constructs from the codebook appear in the text
+2. For each construct found, extract ALL instances where it appears
+3. For each instance, provide:
+   - The construct name
+   - An exact quote from the text
+   - A confidence score from 0 to 1
 
-Identified constructs:"""
-
-    default_coding_prompt = """You are extracting specific instances of a psychological construct from text.
-
-Text to analyze:
-{text}
-
-Construct: {construct_name}
-Definition: {construct_definition}
-
-Find ALL instances where this construct appears in the text. For each instance:
-1. Extract the exact quote
-2. Assign a confidence score from 0 to 1
-
-Return your response in this exact format:
+Format your response EXACTLY like this:
+CONSTRUCT: [construct name]
 QUOTE: [exact quote from text]
-CONFIDENCE: [score between 0 and 1]
+CONFIDENCE: [0-1 score]
 
-(Repeat for each instance found)
+CONSTRUCT: [construct name]
+QUOTE: [another quote]
+CONFIDENCE: [0-1 score]
+
+(Continue for all instances of all constructs found)
 
 Your response:"""
 
-    identification_prompt = st.text_area(
-        "Identification Prompt",
-        value=default_identification_prompt,
-        height=200,
-        help="Prompt to identify which constructs are present",
+    custom_prompt = st.text_area(
+        "Prompt Template",
+        value=default_prompt,
+        height=400,
+        help="Single prompt that processes all constructs at once. Use {text} and {codebook} placeholders.",
     )
 
-    coding_prompt = st.text_area(
-        "Coding Prompt",
-        value=default_coding_prompt,
-        height=300,
-        help="Prompt to extract specific instances of each construct",
-    )
-
-
-if api_key:
+# Initialize API
+if api_key and model_name:
     try:
         lm = dspy.LM(
             model=f"openrouter/{model_name}",
@@ -226,23 +233,28 @@ else:
     api_configured = False
 
 
+# Processing functions
 def call_llm(prompt: str) -> str:
     """Call LLM with a prompt using dspy"""
     response = dspy.Predict("prompt -> response")(prompt=prompt)
     return response.response
 
 
-def parse_coding_response(response: str) -> List[dict]:
-    """Parse the LLM response to extract quotes and confidences"""
+def parse_response(response: str) -> List[dict]:
+    """Parse the LLM response to extract all construct instances"""
     results = []
     lines = response.strip().split("\n")
 
+    current_construct = None
     current_quote = None
     current_confidence = None
 
     for line in lines:
         line = line.strip()
-        if line.startswith("QUOTE:"):
+
+        if line.startswith("CONSTRUCT:"):
+            current_construct = line.replace("CONSTRUCT:", "").strip()
+        elif line.startswith("QUOTE:"):
             current_quote = line.replace("QUOTE:", "").strip()
         elif line.startswith("CONFIDENCE:"):
             conf_str = line.replace("CONFIDENCE:", "").strip()
@@ -251,10 +263,16 @@ def parse_coding_response(response: str) -> List[dict]:
             except ValueError:
                 current_confidence = 0.5
 
-            if current_quote and current_confidence is not None:
+            # When we have all three pieces, save the result
+            if current_construct and current_quote and current_confidence is not None:
                 results.append(
-                    {"quote": current_quote, "confidence": current_confidence}
+                    {
+                        "construct": current_construct,
+                        "quote": current_quote,
+                        "confidence": current_confidence,
+                    }
                 )
+                # Reset for next instance (but keep construct for multiple quotes of same construct)
                 current_quote = None
                 current_confidence = None
 
@@ -264,44 +282,28 @@ def parse_coding_response(response: str) -> List[dict]:
 def code_single_document(
     text: str, codebook: pd.DataFrame, doc_id: str = None
 ) -> pd.DataFrame:
-    """Code constructs in a single document"""
+    """Code constructs in a single document - processes ALL constructs in one prompt"""
 
     codebook_str = "\n".join(
         [f"- {row['Construct']}: {row['Definition']}" for _, row in codebook.iterrows()]
     )
 
-    id_prompt = identification_prompt.format(text=text, codebook=codebook_str)
-    identification_response = call_llm(id_prompt)
+    prompt = custom_prompt.format(text=text, codebook=codebook_str)
 
-    identified = [c.strip() for c in identification_response.split(",") if c.strip()]
+    response = call_llm(prompt)
+
+    instances = parse_response(response)
 
     results = []
-    for construct_name in identified:
-        construct_row = codebook[
-            codebook["Construct"].str.lower() == construct_name.lower()
-        ]
-
-        if construct_row.empty:
-            continue
-
-        definition = construct_row.iloc[0]["Definition"]
-
-        code_prompt = coding_prompt.format(
-            text=text, construct_name=construct_name, construct_definition=definition
-        )
-        coding_response = call_llm(code_prompt)
-
-        instances = parse_coding_response(coding_response)
-
-        for instance in instances:
-            result = {
-                "Construct": construct_name,
-                "Quote": instance["quote"],
-                "Confidence": instance["confidence"],
-            }
-            if doc_id is not None:
-                result["Document_ID"] = doc_id
-            results.append(result)
+    for instance in instances:
+        result = {
+            "Construct": instance["construct"],
+            "Quote": instance["quote"],
+            "Confidence": instance["confidence"],
+        }
+        if doc_id is not None:
+            result["Document_ID"] = doc_id
+        results.append(result)
 
     return pd.DataFrame(results)
 
@@ -313,7 +315,7 @@ def code_constructs(
     text_col: str = None,
     codebook: pd.DataFrame = None,
 ):
-    """Main function to code constructs - handles both single and multi-document"""
+    """Main function to code constructs - loops through documents, all constructs per document"""
 
     all_results = []
 
@@ -337,7 +339,8 @@ def code_constructs(
 
             try:
                 doc_results = code_single_document(text, codebook, doc_id)
-                all_results.append(doc_results)
+                if not doc_results.empty:
+                    all_results.append(doc_results)
             except Exception as e:
                 st.warning(f"Error processing document {doc_id}: {str(e)}")
                 continue
@@ -351,7 +354,8 @@ def code_constructs(
     else:
         with st.spinner("Processing document..."):
             doc_results = code_single_document(text_content, codebook)
-            all_results.append(doc_results)
+            if not doc_results.empty:
+                all_results.append(doc_results)
 
     if all_results:
         final_df = pd.concat(all_results, ignore_index=True)
@@ -362,7 +366,6 @@ def code_constructs(
         ), stopped
 
 
-# Main execution
 if text_file and codebook_file and api_configured:
     st.divider()
 
@@ -388,7 +391,6 @@ if text_file and codebook_file and api_configured:
                     st.subheader("📊 Results")
                     st.dataframe(results_df, use_container_width=True)
 
-                    # Download button
                     csv = results_df.to_csv(index=False)
                     st.download_button(
                         label="⬇️ Download CSV",
@@ -407,7 +409,9 @@ if text_file and codebook_file and api_configured:
                 st.exception(e)
 
 elif not api_configured:
-    st.info("👈 Please enter your OpenRouter API key in the sidebar to get started")
+    st.info(
+        "👈 Please enter your OpenRouter API key and select a model in the sidebar to get started"
+    )
 elif not text_file or not codebook_file:
     st.info("👆 Upload both text and codebook files to begin")
 
